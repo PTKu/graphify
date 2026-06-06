@@ -63,6 +63,18 @@ Every extractor returns:
 4. Add the tree-sitter package to `pyproject.toml` dependencies.
 5. Add a fixture file to `tests/fixtures/` and tests to `tests/test_languages.py`.
 
+For languages with no available tree-sitter grammar, write a regex / line-based
+extractor instead (same `extract_<lang>(path) -> dict` contract, no
+`pyproject.toml` dependency). Examples: `extract_markdown`, `extract_pascal`,
+and `extract_st` (SIMATIC-AX Structured Text — IEC 61131-3 / AX OOP dialect,
+parsed with a block-keyword stack since no grammar exists for the AX dialect).
+
+Filename-routed manifest extractors live in their own modules and are dispatched
+by `_get_extractor()` before the suffix table: `mcp_ingest.py`
+(`extract_mcp_config`) for MCP config files, and `apax_ingest.py`
+(`extract_apax_manifest`) for SIMATIC-AX `apax.yml` / `apax-lock.json` package
+manifests (emits the package dependency graph).
+
 ## Security
 
 All external input passes through `graphify/security.py` before use:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .cache import load_cached, save_cached
+from .apax_ingest import extract_apax_manifest, is_apax_manifest_path
 from .mcp_ingest import extract_mcp_config, is_mcp_config_path
 
 _RECURSION_LIMIT = 10_000
@@ -10704,6 +10705,276 @@ def extract_terraform(path: Path) -> dict:
     return {"nodes": nodes, "edges": edges}
 
 
+# ── SIMATIC-AX Structured Text (.st) extractor ─────────────────────────────────
+#
+# IEC 61131-3 / AX-dialect (Siemens SIMATIC AX) Structured Text. No tree-sitter
+# grammar exists for the AX OOP dialect, so this is a regex / line-based scanner
+# in the spirit of extract_markdown and extract_pascal — pure line parsing, no
+# tree-sitter dependency. ST is block-keyword delimited (CLASS … END_CLASS,
+# METHOD … END_METHOD, NAMESPACE … END_NAMESPACE, …) which parses cleanly.
+
+_ST_MODIFIERS = r"(?:PUBLIC|PRIVATE|PROTECTED|INTERNAL|ABSTRACT|FINAL|OVERRIDE)"
+
+_ST_NAMESPACE_RE = re.compile(r"^\s*NAMESPACE\s+([A-Za-z_][\w.]*)", re.IGNORECASE)
+_ST_CLASS_RE = re.compile(
+    r"^\s*CLASS\s+(?:" + _ST_MODIFIERS + r"\s+)*([A-Za-z_]\w*)"
+    r"(?:\s+EXTENDS\s+([A-Za-z_][\w.]*))?"
+    r"(?:\s+IMPLEMENTS\s+([A-Za-z_][\w.,\s]*?))?\s*$",
+    re.IGNORECASE,
+)
+_ST_INTERFACE_RE = re.compile(
+    r"^\s*INTERFACE\s+(?:" + _ST_MODIFIERS + r"\s+)*([A-Za-z_]\w*)"
+    r"(?:\s+EXTENDS\s+([A-Za-z_][\w.,\s]*?))?\s*$",
+    re.IGNORECASE,
+)
+_ST_METHOD_RE = re.compile(
+    r"^\s*METHOD\s+(?:" + _ST_MODIFIERS + r"\s+)*([A-Za-z_]\w*)",
+    re.IGNORECASE,
+)
+# FUNCTION (not FUNCTION_BLOCK — the trailing "_" defeats the \s+ after FUNCTION).
+_ST_FUNCTION_RE = re.compile(
+    r"^\s*FUNCTION\s+(?:" + _ST_MODIFIERS + r"\s+)*([A-Za-z_]\w*)",
+    re.IGNORECASE,
+)
+_ST_USING_RE = re.compile(r"^\s*USING\s+([A-Za-z_][\w.]*)\s*;", re.IGNORECASE)
+# A call site: an identifier (optionally dotted, e.g. THIS.Configure or
+# _logger.Info) immediately followed by "(". The callee is the last segment.
+_ST_CALL_RE = re.compile(r"([A-Za-z_]\w*(?:\.\w+)*)\s*\(")
+# Control-flow / language keywords that can precede "(" but are not calls.
+_ST_CALL_KEYWORDS = frozenset({
+    "IF", "ELSIF", "ELSE", "CASE", "FOR", "WHILE", "REPEAT", "UNTIL",
+    "RETURN", "EXIT", "CONTINUE", "AND", "OR", "NOT", "XOR", "MOD",
+    "TO", "BY", "DO", "THEN", "OF", "THIS", "SUPER",
+})
+# Block kinds whose bodies contain executable statements worth scanning for calls.
+_ST_BODY_BLOCKS = frozenset({
+    "END_METHOD", "END_FUNCTION", "END_PROGRAM", "END_CONFIGURATION",
+})
+_ST_TYPE_OPEN_RE = re.compile(r"^\s*TYPE\b", re.IGNORECASE)
+# A type definition inside TYPE … END_TYPE: `Name : <spec>`. The negative
+# lookahead on `=` skips enum members (`Idle := 0`), which use `:=`.
+_ST_TYPE_MEMBER_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*:(?!=)")
+
+
+def _st_strip_comments(source: str) -> list[str]:
+    """Return the source split into lines with comments blanked out.
+
+    Removes ``//`` line comments and ``(* … *)`` / ``/* … */`` block comments
+    (which may span lines), preserving the line count so reported line numbers
+    stay accurate. Characters inside comments become spaces.
+    """
+    out: list[str] = []
+    in_block = False
+    block_close = ""
+    for line in source.splitlines():
+        buf = []
+        i = 0
+        n = len(line)
+        while i < n:
+            two = line[i:i + 2]
+            if in_block:
+                if two == block_close:
+                    in_block = False
+                    buf.append("  ")
+                    i += 2
+                    continue
+                buf.append(" ")
+                i += 1
+                continue
+            if two == "//":
+                break  # rest of line is a comment
+            if two == "(*":
+                in_block, block_close = True, "*)"
+                buf.append("  ")
+                i += 2
+                continue
+            if two == "/*":
+                in_block, block_close = True, "*/"
+                buf.append("  ")
+                i += 2
+                continue
+            buf.append(line[i])
+            i += 1
+        out.append("".join(buf))
+    return out
+
+
+def extract_st(path: Path) -> dict:
+    """Extract structural nodes and edges from a SIMATIC-AX Structured Text file.
+
+    Produces nodes for namespaces and classes (more kinds added incrementally),
+    and ``contains`` edges from the file down through the declaration tree.
+    """
+    try:
+        source = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        return {"nodes": [], "edges": [], "error": str(e)}
+
+    stem = _file_stem(path)
+    str_path = str(path)
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def add_node(nid: str, label: str, line: int, kind: str) -> None:
+        if nid and nid not in seen_ids:
+            seen_ids.add(nid)
+            nodes.append({"id": nid, "label": label, "file_type": "code",
+                          "source_file": str_path, "source_location": f"L{line}",
+                          "metadata": {"st_kind": kind}})
+
+    def add_edge(src: str, tgt: str, relation: str, line: int,
+                 confidence: str = "EXTRACTED", context: str | None = None) -> None:
+        if not src or not tgt or src == tgt:
+            return
+        edge = {"source": src, "target": tgt, "relation": relation,
+                "confidence": confidence, "source_file": str_path,
+                "source_location": f"L{line}", "weight": 1.0}
+        if context:
+            edge["context"] = context
+        edges.append(edge)
+
+    file_nid = _make_id(str_path)
+    add_node(file_nid, path.name, 1, "file")
+
+    # Stack of currently-open named blocks: (close_keyword, node_id).
+    # The parent for a new declaration is the nearest enclosing block, or the
+    # file node when nothing is open.
+    block_stack: list[tuple[str, str]] = []
+
+    def current_parent() -> str:
+        return block_stack[-1][1] if block_stack else file_nid
+
+    def emit_extends(owner_nid: str, raw_bases: str | None, line: int) -> None:
+        for raw in (raw_bases or "").split(","):
+            base = raw.strip().split(".")[-1]
+            if not base:
+                continue
+            btgt = _make_id(stem, "class", base)
+            add_node(btgt, base, line, "class")
+            add_edge(owner_nid, btgt, "extends", line)
+
+    def emit_implements(owner_nid: str, raw_ifaces: str | None, line: int) -> None:
+        for raw in (raw_ifaces or "").split(","):
+            iname = raw.strip().split(".")[-1]
+            if not iname:
+                continue
+            # Use the interface id scheme so this links to a locally declared
+            # interface node when one exists (same file).
+            itgt = _make_id(stem, "interface", iname)
+            add_node(itgt, iname, line, "interface")
+            add_edge(owner_nid, itgt, "implements", line)
+
+    lines = _st_strip_comments(source)
+    for line_num_0, line_text in enumerate(lines):
+        line_num = line_num_0 + 1
+        stripped = line_text.strip()
+        if not stripped:
+            continue
+
+        upper = stripped.upper()
+
+        # Close the nearest block only when END_* matches the keyword that
+        # opened the top of the stack. END_VAR / END_IF / END_CASE etc. (blocks
+        # we never push) are thus ignored rather than wrongly closing a decl.
+        if upper.startswith("END_"):
+            if block_stack and upper.startswith(block_stack[-1][0]):
+                block_stack.pop()
+            continue
+
+        m = _ST_USING_RE.match(line_text)
+        if m:
+            name = m.group(1)
+            tgt = _make_id(stem, "import", name)
+            add_node(tgt, name, line_num, "import")
+            add_edge(current_parent(), tgt, "imports", line_num, context="import")
+            continue
+
+        # A TYPE … END_TYPE block groups one or more type definitions. The block
+        # itself gets no node; each `Name : <spec>` inside becomes a type node
+        # parented to the enclosing scope. The block id reuses that parent so
+        # current_parent() stays the namespace while inside.
+        if _ST_TYPE_OPEN_RE.match(line_text):
+            block_stack.append(("END_TYPE", current_parent()))
+            continue
+        if block_stack and block_stack[-1][0] == "END_TYPE":
+            tm = _ST_TYPE_MEMBER_RE.match(line_text)
+            if tm:
+                name = tm.group(1)
+                nid = _make_id(stem, "type", name)
+                add_node(nid, name, line_num, "type")
+                add_edge(current_parent(), nid, "contains", line_num)
+            continue
+
+        m = _ST_NAMESPACE_RE.match(line_text)
+        if m:
+            name = m.group(1)
+            nid = _make_id(stem, "ns", name)
+            add_node(nid, name, line_num, "namespace")
+            add_edge(current_parent(), nid, "contains", line_num)
+            block_stack.append(("END_NAMESPACE", nid))
+            continue
+
+        m = _ST_CLASS_RE.match(line_text)
+        if m:
+            name = m.group(1)
+            nid = _make_id(stem, "class", name)
+            add_node(nid, name, line_num, "class")
+            add_edge(current_parent(), nid, "contains", line_num)
+            emit_extends(nid, m.group(2), line_num)
+            emit_implements(nid, m.group(3), line_num)
+            block_stack.append(("END_CLASS", nid))
+            continue
+
+        m = _ST_INTERFACE_RE.match(line_text)
+        if m:
+            name = m.group(1)
+            nid = _make_id(stem, "interface", name)
+            add_node(nid, name, line_num, "interface")
+            add_edge(current_parent(), nid, "contains", line_num)
+            emit_extends(nid, m.group(2), line_num)
+            block_stack.append(("END_INTERFACE", nid))
+            continue
+
+        m = _ST_METHOD_RE.match(line_text)
+        if m:
+            owner = current_parent()
+            name = m.group(1)
+            nid = _make_id(stem, "method", owner, name)
+            add_node(nid, f"{name}()", line_num, "method")
+            add_edge(owner, nid, "contains", line_num)
+            # Interface methods are often declared on a single line
+            # (METHOD Run : BOOL END_METHOD) — only open a block when the
+            # method body actually continues onto later lines.
+            if "END_METHOD" not in upper:
+                block_stack.append(("END_METHOD", nid))
+            continue
+
+        m = _ST_FUNCTION_RE.match(line_text)
+        if m:
+            name = m.group(1)
+            nid = _make_id(stem, "function", name)
+            add_node(nid, f"{name}()", line_num, "function")
+            add_edge(current_parent(), nid, "contains", line_num)
+            block_stack.append(("END_FUNCTION", nid))
+            continue
+
+        # Body statement: scan for calls when inside a method/function/program
+        # body. Attribute pragmas ({…}) are skipped to avoid spurious callees.
+        if (block_stack and block_stack[-1][0] in _ST_BODY_BLOCKS
+                and not stripped.startswith("{")):
+            owner = current_parent()
+            for cm in _ST_CALL_RE.finditer(line_text):
+                callee = cm.group(1).split(".")[-1]
+                if not callee or callee.upper() in _ST_CALL_KEYWORDS:
+                    continue
+                ctgt = _make_id(stem, "callee", callee)
+                add_node(ctgt, f"{callee}()", line_num, "call")
+                add_edge(owner, ctgt, "calls", line_num, confidence="INFERRED")
+
+    return {"nodes": nodes, "edges": edges, "input_tokens": 0, "output_tokens": 0}
+
+
 _DISPATCH: dict[str, Any] = {
     ".py": extract_python,
     ".js": extract_js,
@@ -10786,6 +11057,7 @@ _DISPATCH: dict[str, Any] = {
     ".vbproj": extract_csproj,
     ".razor": extract_razor,
     ".cshtml": extract_razor,
+    ".st": extract_st,
 }
 
 
@@ -10793,6 +11065,11 @@ def _get_extractor(path: Path) -> Any | None:
     """Return the correct extractor function for a file, or None if unsupported."""
     if path.name.endswith(".blade.php"):
         return extract_blade
+    # SIMATIC-AX manifests (apax.yml / apax-lock.json) are routed by filename so
+    # they get dependency-graph nodes instead of opaque YAML/JSON keys. The lock
+    # file must be caught here before the generic .json dispatch below.
+    if is_apax_manifest_path(path):
+        return extract_apax_manifest
     # MCP config files (.mcp.json, claude_desktop_config.json, ...) are routed
     # by filename before generic .json dispatch so they get MCP-aware nodes
     # (servers, commands, packages, env vars) instead of opaque JSON keys.

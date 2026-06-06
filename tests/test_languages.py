@@ -8,7 +8,7 @@ from graphify.extract import (
     extract_swift, extract_go, extract_julia, extract_js, extract_fortran,
     extract_groovy, extract_sln, extract_csproj, extract_razor,
     extract_dm, extract_dmi, extract_dmm, extract_dmf,
-    extract_powershell,
+    extract_powershell, extract_st,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1553,3 +1553,71 @@ def test_razor_no_dangling_edges():
     node_ids = {n["id"] for n in r["nodes"]}
     for e in r["edges"]:
         assert e["source"] in node_ids
+
+
+# ── SIMATIC-AX Structured Text (.st) ───────────────────────────────────────────
+
+def test_st_finds_class():
+    r = extract_st(FIXTURES / "sample.st")
+    assert any("AxoComponent" in l for l in _labels(r))
+
+def test_st_finds_interface():
+    r = extract_st(FIXTURES / "sample.st")
+    assert any("IComponent" in l for l in _labels(r))
+
+def test_st_finds_methods():
+    r = extract_st(FIXTURES / "sample.st")
+    labels = _labels(r)
+    assert any("Run" in l for l in labels)
+    assert any("Configure" in l for l in labels)
+    assert any("GetMode" in l for l in labels)
+
+def test_st_finds_function():
+    r = extract_st(FIXTURES / "sample.st")
+    assert any("CalculateChecksum" in l for l in _labels(r))
+
+def test_st_finds_type():
+    r = extract_st(FIXTURES / "sample.st")
+    assert any("eMode" in l for l in _labels(r))
+
+def test_st_finds_imports():
+    r = extract_st(FIXTURES / "sample.st")
+    import_edges = _edges_with_relation(r, "imports")
+    assert import_edges
+    assert all(e.get("context") == "import" for e in import_edges)
+    labels = " ".join(_labels(r))
+    assert "AXOpen.Core" in labels and "AXOpen.Logging" in labels
+
+def test_st_finds_inheritance():
+    r = extract_st(FIXTURES / "sample.st")
+    rels = _relations(r)
+    assert "extends" in rels
+    assert "implements" in rels
+    assert ("AxoComponent", "AxoObject") in _edge_labels(r, "extends")
+    assert ("AxoComponent", "IComponent") in _edge_labels(r, "implements")
+
+def test_st_finds_calls():
+    r = extract_st(FIXTURES / "sample.st")
+    assert "calls" in _relations(r)
+    call_targets = {tgt for _, tgt in _calls(r)}
+    assert any("Configure" in t for t in call_targets)
+    assert any("Info" in t for t in call_targets)
+
+def test_st_no_error():
+    r = extract_st(FIXTURES / "sample.st")
+    assert "error" not in r
+
+def test_st_no_dangling_edges():
+    r = extract_st(FIXTURES / "sample.st")
+    node_ids = {n["id"] for n in r["nodes"]}
+    for e in r["edges"]:
+        assert e["source"] in node_ids
+        assert e["target"] in node_ids
+
+def test_st_classified_as_code():
+    from graphify.detect import classify_file, FileType
+    assert classify_file(FIXTURES / "sample.st") == FileType.CODE
+
+def test_st_dispatch_routes_to_extractor():
+    from graphify.extract import _get_extractor
+    assert _get_extractor(FIXTURES / "sample.st") is extract_st

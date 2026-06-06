@@ -230,6 +230,8 @@ To remove graphify from all platforms at once: `graphify uninstall` (add `--purg
 |------|-----------|
 | Code (28 tree-sitter grammars) | `.py .ts .js .jsx .tsx .mjs .go .rs .java .c .cpp .h .hpp .rb .cs .kt .scala .php .swift .lua .luau .zig .ps1 .ex .exs .m .mm .jl .vue .svelte .astro .groovy .gradle .dart .v .sv .svh .sql .f .f90 .f95 .f03 .f08 .pas .pp .dpr .dpk .lpr .inc .dfm .lfm .lpk .sh .bash .json .dm .dme .dmi .dmm .dmf .sln .csproj .fsproj .vbproj .razor .cshtml` (`.dm`/`.dme` requires `uv tool install graphifyy[dm]`) |
 | Terraform / HCL | `.tf .tfvars .hcl` (requires `uv tool install graphifyy[terraform]`) |
+| SIMATIC AX (Structured Text) | `.st` — IEC 61131-3 / AX OOP dialect: namespaces, classes, interfaces, function blocks, functions, methods, types, `USING` imports, inheritance, calls (regex-based, no extra install) |
+| apax manifests | `apax.yml` `apax-lock.json` — extracts the SIMATIC-AX package dependency graph (`@ax`/`@inxton` packages, dependencies/devDependencies/catalogs) |
 | MCP configs | `.mcp.json` `mcp.json` `mcp_servers.json` `claude_desktop_config.json` — extracts server nodes, package refs, env var requirements |
 | Docs | `.md .mdx .qmd .html .txt .rst .yaml .yml` |
 | Office | `.docx .xlsx` (requires `uv tool install graphifyy[office]`) |
